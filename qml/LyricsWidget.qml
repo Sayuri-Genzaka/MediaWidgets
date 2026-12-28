@@ -366,19 +366,34 @@ Widget {
         return bezierAxis(parameter, 0.7, 1)
     }
 
+    // Carminium 桌面歌词飞出、飞入使用的三次贝塞尔曲线。
+    function lyricBezier(progress, x1, y1, x2, y2) {
+        var x = clamp01(progress)
+        if (x === 0 || x === 1)
+            return x
+        var lower = 0, upper = 1, parameter = x
+        for (var i = 0; i < 24; ++i) {
+            var currentX = bezierAxis(parameter, x1, x2)
+            if (Math.abs(currentX - x) < 0.000001)
+                break
+            if (currentX < x)
+                lower = parameter
+            else
+                upper = parameter
+            parameter = (lower + upper) / 2
+        }
+        return bezierAxis(parameter, y1, y2)
+    }
+
     // ---- 换行：一条 0 → 1 的归一化进度 ----
     // 前 lineSwapAtMs 是「送出」阶段（画面里仍是旧行），之后是「映入」阶段（新行）。
     property real linePulse: 1
     property var pendingLine: null
     // 时长预算（整段换行 = 送出 + 映入，控制在 ~340–450ms 内）：
-    // 旧值 200 + 400 + 错峰 ≈ 830ms（十来个词的行），一句歌词往往只有 2–3s，
-    // 近三分之一的时间都在动，观感拖沓。这里把「映入」压成固定预算：
-    // 词再多也只是把错峰间距收紧，总时长不跟着膨胀。
-    readonly property int lineSwapAtMs: 140
-    // 单个词的落位时长
+    // Carminium 桌面歌词使用 170ms 飞出、430ms 飞入。
+    readonly property int lineSwapAtMs: 170
     readonly property int lineWordSpanMs: 200
-    // 映入总预算（含全部错峰）：最后落地的词刚好压在预算末尾
-    readonly property int lineEnterBudgetMs: 300
+    readonly property int lineEnterBudgetMs: 430
 
     // 本次换行的时长参数在**开始时一次性定死**，不随 shownWords 现算：
     // 切换点一到 shownWords 就换成新行，若时长跟着新行词数重算，
@@ -403,13 +418,10 @@ Widget {
 
     // 送出阶段的线性进度（真实时间 ↔ 进度线性对应）
     readonly property real lineExitLinear: clamp01(lineElapsedMs / lineSwapAtMs)
-    // 位移用前段快、后段缓的 easeOutCubic：旧行一上来就明显抬起来。
-    // 若用 easeInCubic（前段几乎不动、后段猛冲），位移会被同时进行的淡出盖掉，
-    // 观感上等于「没有滑出」—— 实测 45% 处才抬起 9%，肉眼根本看不见。
     readonly property real lineExitProgress: {
         if (!lyricAnimationsEnabled)
             return 0
-        return easeOutCubic(lineExitLinear)
+        return lyricBezier(lineExitLinear, 0.3, 0, 0.8, 0.15)
     }
     readonly property real lineEnterProgress: {
         if (!lyricAnimationsEnabled)
@@ -417,7 +429,7 @@ Widget {
         var elapsed = lineElapsedMs - lineSwapAtMs
         if (elapsed <= 0)
             return 0
-        return emphasizedDecelerate(elapsed / Math.max(1, activeEnterWindowMs))
+        return lyricBezier(elapsed / Math.max(1, activeEnterWindowMs), 0.3, 1.25, 0.44, 1)
     }
 
     // 逐词进度只在「映入」阶段推进；送出阶段恒为终值 —— 词组保持原位，
@@ -607,22 +619,20 @@ Widget {
 
     // ---- 歌词块的统一位移与不透明度 ----
     // 纵向：送出阶段整体上抬，映入阶段自下方落位
-    readonly property real lineLiftPx: Math.max(12, sweepRow.pixelSize * 0.6)
+    readonly property real lineLiftPx: Math.max(12, sweepRow.height)
     readonly property real lyricSlideY: {
         if (!lyricAnimationsEnabled || linePulse >= 1)
             return 0
         if (lineElapsedMs < lineSwapAtMs)
-            return -lineExitProgress * lineLiftPx
-        return (1 - easeOutCubic(lineEnterProgress)) * lineLiftPx
+            return -lineExitProgress * lineLiftPx * 0.32
+        return (1 - lineEnterProgress) * lineLiftPx * 0.46
     }
     readonly property real lineOpacity: {
         if (!lyricAnimationsEnabled || linePulse >= 1)
             return 1
         if (lineElapsedMs < lineSwapAtMs)
-            // 淡出故意走后段加速（easeInCubic）：位移先走、透明度后掉。
-            // 两者同步的话内容还没抬起来就淡没了，等于白做位移。
-            return 1 - easeInCubic(lineExitLinear)
-        return lineEnterProgress
+            return 1 - lineExitProgress
+        return clamp01(lineEnterProgress)
     }
     // 换歌（横向 + 整块）× 换行（纵向 + 淡出）× 关动画时的轻量淡入
     readonly property real lyricSlideX: songSlideX
@@ -718,11 +728,8 @@ Widget {
         // 当场就把新词提交上去。此时 pendingLine 还是 null，这一步天然免疫。
         linePulseAnim.stop()
         linePulse = 0
-        var count = (words && words.length) ? words.length : 1
-        activeWordStaggerMs = wordStaggerFor(count)
-        // 映入窗口 = 单词落位 + 全部错峰：驱动器与最后一个词的落位精确同时结束，
-        // 既没有「词都落完还在空转」的长尾，也不会在末词差半拍时被 linePulse 截断。
-        activeEnterWindowMs = lineWordSpanMs + activeWordStaggerMs * (count - 1)
+        activeWordStaggerMs = 0
+        activeEnterWindowMs = lineEnterBudgetMs
         activePulseDuration = lineSwapAtMs + activeEnterWindowMs
         pendingLine = line
         linePulseAnim.start()
@@ -897,13 +904,7 @@ Widget {
                 // 换行后只做一次 1.05 → 1 的回落，随后恒为 1，不影响卡拉OK 扫描。
                 // 注意：不能用 baseText.height（首帧还未布局，会得到 NaN 并把整个
                 // delegate 的 scale 污染成 NaN，入场动画直接消失）。
-                readonly property real lineEnterScale: {
-                    if (!root.lyricAnimationsEnabled || root.linePulse >= 1)
-                        return 1
-                    // 起步略过冲再回落，给出「弹一下」的灵动感；
-                    // 送出阶段 lineEnterProgress 恒为 0，缩放保持 1 不起伏
-                    return 1 + 0.06 * Math.sin(Math.PI * Math.min(1, root.lineEnterProgress * 1.15))
-                }
+                readonly property real lineEnterScale: 1
                 transformOrigin: Item.Center
                 scale: lineEnterScale
             }
@@ -1050,8 +1051,12 @@ Widget {
 
         Behavior on displayedScrollX {
             enabled: sweep.scrollAnimating
-            // 短于后端 100ms 节拍，跟随及时且不在两次 tick 间拖尾
-            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+            // 快速起步后平滑减速，减轻逐次更新目标时的速度突变。
+            NumberAnimation {
+                duration: 100
+                easing.type: Easing.BezierSpline
+                easing.bezierCurve: [0.22, 0.61, 0.36, 1.0, 1.0, 1.0]
+            }
         }
 
         function prepareLineChange() {
@@ -1185,8 +1190,8 @@ Widget {
                     // 否则「迟到的词」看起来只是淡入，没有冲进来的感觉
                     readonly property real enterEased: root.easeOutBack(enterProgress)
                     // 位移幅度取字号比例而非 baseText.height：后者在首帧仍是 NaN
-                    readonly property real enterTranslateY: (1 - enterEased) * sweep.pixelSize * 0.95
-                    readonly property real enterScale: 1 + (1 - enterEased) * 0.32
+                    readonly property real enterTranslateY: 0
+                    readonly property real enterScale: 1
 
                     transformOrigin: Item.Bottom
                     scale: enterScale
